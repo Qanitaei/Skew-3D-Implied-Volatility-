@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Pull the latest Alpaca options matrices and build mispricing payloads.
 
-Source KV: alpaca-options-matrix-backup (e290dbe341d3496aac5e47d17042b3e5)
+Source R2: alpaca-options-matrix-backup
+  by-date/{YYYY-MM-DD}/manifest
+  {SYMBOL}/options_matrix/{YYYY-MM-DD}
 Writes data/iv_surface_payload.json with overpriced / underpriced rankings
-plus per-ticker expiration × strike matrices.
+plus per-ticker expiration × strike matrices. Derived SKEW_IV history is
+append-only (dated as_of keys); uploads must merge the global manifest.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ sys.path.insert(0, str(SCRIPTS))
 from cf_utils import verify_token  # noqa: E402
 
 SOURCE_NAMESPACE = "alpaca-options-matrix-backup"
-SOURCE_NAMESPACE_ID = "e290dbe341d3496aac5e47d17042b3e5"
+SOURCE_R2_BUCKET = "alpaca-options-matrix-backup"
 DEFAULT_OUT = ROOT / "data" / "iv_surface_payload.json"
 SURFACE_DEFAULTS = [
     "NVDA",
@@ -168,6 +171,87 @@ def list_keys(
     return keys
 
 
+def r2_get_json(account_id: str, bucket: str, token: str, key: str):
+    """Read a JSON object from the Alpaca options-matrix R2 bucket."""
+    encoded = urllib.parse.quote(key, safe="")
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        f"/r2/buckets/{urllib.parse.quote(bucket, safe='')}/objects/{encoded}"
+    )
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    try:
+        raw = _urlopen_with_retries(req, timeout=240).decode()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    if not raw:
+        return None
+    return json.loads(raw)
+
+
+def r2_list_keys(
+    account_id: str,
+    bucket: str,
+    token: str,
+    *,
+    prefix: str = "",
+    per_page: int = 1000,
+) -> list[str]:
+    """List object keys in an R2 bucket (prefix scan with start_after pagination)."""
+    keys: list[str] = []
+    start_after: str | None = None
+    seen: set[str] = set()
+    while True:
+        qs = [f"per_page={per_page}"]
+        if prefix:
+            qs.append(f"prefix={urllib.parse.quote(prefix)}")
+        if start_after:
+            qs.append(f"start_after={urllib.parse.quote(start_after)}")
+        url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+            f"/r2/buckets/{urllib.parse.quote(bucket, safe='')}/objects?{'&'.join(qs)}"
+        )
+        data = api_json(url, token)
+        objs = data.get("result") or []
+        if isinstance(objs, dict):
+            objs = objs.get("objects") or objs.get("items") or []
+        if not objs:
+            break
+        page_keys: list[str] = []
+        for obj in objs:
+            key = obj.get("key") if isinstance(obj, dict) else str(obj)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            page_keys.append(key)
+            keys.append(key)
+        if not page_keys:
+            break
+        start_after = page_keys[-1]
+        info = data.get("result_info") or {}
+        truncated = info.get("is_truncated")
+        if truncated is False:
+            break
+        if truncated is None and len(objs) < per_page:
+            break
+    return keys
+
+
+def source_get_json(account_id: str, bucket: str, token: str, key: str):
+    return r2_get_json(account_id, bucket, token, key)
+
+
+def source_list_keys(
+    account_id: str,
+    bucket: str,
+    token: str,
+    *,
+    prefix: str = "",
+) -> list[str]:
+    return r2_list_keys(account_id, bucket, token, prefix=prefix)
+
+
 def matrix_has_quotes(matrix: dict | None) -> bool:
     """True when a matrix contains usable mark/spot quotes for mispricing."""
     if not matrix:
@@ -189,11 +273,11 @@ def matrix_has_quotes(matrix: dict | None) -> bool:
 
 
 def sample_matrix_for_date(
-    account_id: str, namespace_id: str, token: str, as_of: str
+    account_id: str, bucket: str, token: str, as_of: str
 ) -> dict | None:
     for symbol in ("AAPL", "NVDA", "MSFT", "SPY"):
-        matrix = kv_get_json(
-            account_id, namespace_id, token, f"{symbol}/options_matrix/{as_of}"
+        matrix = source_get_json(
+            account_id, bucket, token, f"{symbol}/options_matrix/{as_of}"
         )
         if matrix:
             return matrix
@@ -201,13 +285,13 @@ def sample_matrix_for_date(
 
 
 def discover_matrix_dates(
-    account_id: str, namespace_id: str, token: str
+    account_id: str, bucket: str, token: str
 ) -> list[str]:
     """Collect dated matrix keys from probe symbols (manifest can lag)."""
     dates: set[str] = set()
     for symbol in ("AAPL", "NVDA", "MSFT", "SPY"):
-        for key in list_keys(
-            account_id, namespace_id, token, prefix=f"{symbol}/options_matrix/"
+        for key in source_list_keys(
+            account_id, bucket, token, prefix=f"{symbol}/options_matrix/"
         ):
             m = re.match(
                 rf"{re.escape(symbol)}/options_matrix/(\d{{4}}-\d{{2}}-\d{{2}})$",
@@ -220,7 +304,7 @@ def discover_matrix_dates(
 
 def synthesize_manifest_from_prior(
     account_id: str,
-    namespace_id: str,
+    bucket: str,
     token: str,
     as_of: str,
     prior_manifest: dict | None,
@@ -232,16 +316,16 @@ def synthesize_manifest_from_prior(
         symbols = list(SURFACE_DEFAULTS)
     present = []
     for symbol in symbols:
-        matrix = kv_get_json(
-            account_id, namespace_id, token, f"{symbol}/options_matrix/{as_of}"
+        matrix = source_get_json(
+            account_id, bucket, token, f"{symbol}/options_matrix/{as_of}"
         )
         if matrix and matrix_has_quotes(matrix):
             present.append(symbol)
-    sample = sample_matrix_for_date(account_id, namespace_id, token, as_of)
+    sample = sample_matrix_for_date(account_id, bucket, token, as_of)
     return {
         "success": True,
         "namespace": SOURCE_NAMESPACE,
-        "namespace_id": namespace_id,
+        "r2_bucket": bucket,
         "export_date": as_of,
         "ticker_count": len(present),
         "symbols": present,
@@ -249,20 +333,20 @@ def synthesize_manifest_from_prior(
         "updated_at": (sample or {}).get("exported_at"),
         "session": (sample or {}).get("session"),
         "synthesized": True,
-        "source": "symbol options_matrix keys (by-date manifest missing)",
+        "source": "R2 symbol options_matrix keys (by-date manifest missing)",
     }
 
 
 def resolve_latest_export(
-    account_id: str, namespace_id: str, token: str, explicit: str | None
+    account_id: str, bucket: str, token: str, explicit: str | None
 ) -> tuple[str, dict]:
     if explicit:
-        manifest = kv_get_json(
-            account_id, namespace_id, token, f"by-date/{explicit}/manifest"
+        manifest = source_get_json(
+            account_id, bucket, token, f"by-date/{explicit}/manifest"
         )
         if not manifest:
             # Allow pulling a dated matrix set even if the day manifest lagged.
-            prior_keys = list_keys(account_id, namespace_id, token, prefix="by-date/")
+            prior_keys = source_list_keys(account_id, bucket, token, prefix="by-date/")
             prior_dates = sorted(
                 {
                     m.group(1)
@@ -273,27 +357,27 @@ def resolve_latest_export(
             )
             prior = None
             if prior_dates:
-                prior = kv_get_json(
+                prior = source_get_json(
                     account_id,
-                    namespace_id,
+                    bucket,
                     token,
                     f"by-date/{prior_dates[-1]}/manifest",
                 )
             manifest = synthesize_manifest_from_prior(
-                account_id, namespace_id, token, explicit, prior
+                account_id, bucket, token, explicit, prior
             )
             if not manifest.get("symbols"):
                 raise SystemExit(
                     f"Missing by-date/{explicit}/manifest and no quoted matrices"
                 )
-        sample = sample_matrix_for_date(account_id, namespace_id, token, explicit)
+        sample = sample_matrix_for_date(account_id, bucket, token, explicit)
         if not matrix_has_quotes(sample):
             raise SystemExit(
                 f"Export {explicit} has no usable option quotes (marks/spot empty)"
             )
         return explicit, manifest
 
-    keys = list_keys(account_id, namespace_id, token, prefix="by-date/")
+    keys = source_list_keys(account_id, bucket, token, prefix="by-date/")
     manifest_dates = sorted(
         {
             m.group(1)
@@ -302,36 +386,36 @@ def resolve_latest_export(
             if m
         }
     )
-    matrix_dates = discover_matrix_dates(account_id, namespace_id, token)
+    matrix_dates = discover_matrix_dates(account_id, bucket, token)
     candidates = sorted(set(manifest_dates) | set(matrix_dates), reverse=True)
     if not candidates:
-        raise SystemExit("No by-date manifests or dated matrices found")
+        raise SystemExit("No by-date manifests or dated matrices found in R2")
 
     # Prefer the newest date that still has mark quotes. Empty shell exports
     # (e.g. dated keys with null marks) are skipped in favor of the prior day.
     for as_of in candidates:
-        sample = sample_matrix_for_date(account_id, namespace_id, token, as_of)
+        sample = sample_matrix_for_date(account_id, bucket, token, as_of)
         if not matrix_has_quotes(sample):
             print(
                 f"Skipping {as_of}: sample matrix has no usable quotes",
                 flush=True,
             )
             continue
-        manifest = kv_get_json(
-            account_id, namespace_id, token, f"by-date/{as_of}/manifest"
+        manifest = source_get_json(
+            account_id, bucket, token, f"by-date/{as_of}/manifest"
         )
         if not manifest:
             prior = None
             older = [d for d in manifest_dates if d < as_of]
             if older:
-                prior = kv_get_json(
+                prior = source_get_json(
                     account_id,
-                    namespace_id,
+                    bucket,
                     token,
                     f"by-date/{older[-1]}/manifest",
                 )
             manifest = synthesize_manifest_from_prior(
-                account_id, namespace_id, token, as_of, prior
+                account_id, bucket, token, as_of, prior
             )
             print(
                 f"Synthesized manifest for {as_of} "
@@ -343,7 +427,7 @@ def resolve_latest_export(
         return as_of, manifest
 
     raise SystemExit(
-        "No quoted options matrix export found in alpaca-options-matrix-backup"
+        "No quoted options matrix export found in R2 alpaca-options-matrix-backup"
     )
 
 
@@ -483,10 +567,10 @@ def load_prior_hv_map(
 
 
 def resolve_prior_enriched_date(
-    account_id: str, namespace_id: str, token: str, as_of: str
+    account_id: str, bucket: str, token: str, as_of: str
 ) -> str | None:
     """Newest by-date export before as_of that still has HV/BS enrichment."""
-    keys = list_keys(account_id, namespace_id, token, prefix="by-date/")
+    keys = source_list_keys(account_id, bucket, token, prefix="by-date/")
     dates = sorted(
         {
             m.group(1)
@@ -497,13 +581,13 @@ def resolve_prior_enriched_date(
         reverse=True,
     )
     for date in dates[:12]:
-        sample = kv_get_json(
-            account_id, namespace_id, token, f"NVDA/options_matrix/{date}"
+        sample = source_get_json(
+            account_id, bucket, token, f"NVDA/options_matrix/{date}"
         )
         if extract_hv(sample) is not None:
             return date
-        sample = kv_get_json(
-            account_id, namespace_id, token, f"AAPL/options_matrix/{date}"
+        sample = source_get_json(
+            account_id, bucket, token, f"AAPL/options_matrix/{date}"
         )
         if extract_hv(sample) is not None:
             return date
@@ -513,7 +597,7 @@ def resolve_prior_enriched_date(
 def build_hv_by_symbol(
     *,
     account_id: str,
-    namespace_id: str,
+    bucket: str,
     token: str,
     as_of: str,
     symbols: list[str],
@@ -556,7 +640,7 @@ def build_hv_by_symbol(
     prior_date = None
     if missing:
         prior_date = resolve_prior_enriched_date(
-            account_id, namespace_id, token, as_of
+            account_id, bucket, token, as_of
         )
         print(
             f"HV still missing for {len(missing)} symbols; "
@@ -566,9 +650,9 @@ def build_hv_by_symbol(
 
     if prior_date:
         for idx, symbol in enumerate(missing, 1):
-            prior = kv_get_json(
+            prior = source_get_json(
                 account_id,
-                namespace_id,
+                bucket,
                 token,
                 f"{symbol}/options_matrix/{prior_date}",
             )
@@ -795,8 +879,14 @@ def main() -> None:
     parser.add_argument("--account-id", default=os.getenv("CLOUDFLARE_ACCOUNT_ID", ""))
     parser.add_argument("--api-token", default=os.getenv("CLOUDFLARE_API_TOKEN", ""))
     parser.add_argument(
+        "--bucket",
+        default=os.getenv("CLOUDFLARE_ALPACA_MATRIX_R2_BUCKET", SOURCE_R2_BUCKET),
+        help="R2 bucket holding Alpaca options matrices",
+    )
+    parser.add_argument(
         "--namespace-id",
-        default=os.getenv("CLOUDFLARE_ALPACA_MATRIX_NAMESPACE_ID", SOURCE_NAMESPACE_ID),
+        default=os.getenv("CLOUDFLARE_ALPACA_MATRIX_R2_BUCKET", SOURCE_R2_BUCKET),
+        help=argparse.SUPPRESS,  # backwards-compatible alias for --bucket
     )
     parser.add_argument("--as-of", default="", help="Optional YYYY-MM-DD; default latest")
     parser.add_argument("--out", default=str(DEFAULT_OUT))
@@ -818,9 +908,11 @@ def main() -> None:
     if not account_id or not token:
         raise SystemExit("Missing CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN")
 
+    bucket = (args.bucket or args.namespace_id or SOURCE_R2_BUCKET).strip()
     print(verify_token(token, account_id), file=sys.stderr)
+    print(f"Source R2 bucket={bucket}", flush=True)
     as_of, day_manifest = resolve_latest_export(
-        account_id, args.namespace_id, token, args.as_of or None
+        account_id, bucket, token, args.as_of or None
     )
     symbols = list(day_manifest.get("symbols") or [])
     print(
@@ -848,7 +940,7 @@ def main() -> None:
     # First pass: load all source matrices so we can resolve HV before filtering.
     for idx, symbol in enumerate(symbols, 1):
         key = f"{symbol}/options_matrix/{as_of}"
-        matrix = kv_get_json(account_id, args.namespace_id, token, key)
+        matrix = source_get_json(account_id, bucket, token, key)
         if not matrix:
             empty_no_chain.append(symbol)
             print(f"[{idx}/{len(symbols)}] {symbol} missing", flush=True)
@@ -861,7 +953,7 @@ def main() -> None:
 
     hv_by_symbol, hv_source = build_hv_by_symbol(
         account_id=account_id,
-        namespace_id=args.namespace_id,
+        bucket=bucket,
         token=token,
         as_of=as_of,
         symbols=list(source_matrices.keys()),
@@ -959,7 +1051,9 @@ def main() -> None:
     payload = {
         "as_of": as_of,
         "namespace": SOURCE_NAMESPACE,
-        "namespace_id": args.namespace_id,
+        "namespace_id": bucket,
+        "r2_bucket": bucket,
+        "source_backend": "r2",
         "source_updated_at": day_manifest.get("updated_at"),
         "pulled_at": datetime.now(timezone.utc).isoformat(),
         "kv_tickers": len(symbols) - len(empty_no_chain),

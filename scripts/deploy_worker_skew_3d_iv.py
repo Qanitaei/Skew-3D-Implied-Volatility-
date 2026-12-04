@@ -24,24 +24,25 @@ NAMESPACE_ID = os.getenv(
     "6090feecea284af3a313401f8d0ef0a9",
 )
 SOURCE_NAMESPACE = os.getenv("ALPACA_MATRIX_NAMESPACE_NAME", "alpaca-options-matrix-backup")
-SOURCE_NAMESPACE_ID = os.getenv(
-    "ALPACA_MATRIX_NAMESPACE_ID",
-    "e290dbe341d3496aac5e47d17042b3e5",
+SOURCE_R2_BUCKET = os.getenv(
+    "ALPACA_MATRIX_R2_BUCKET",
+    "alpaca-options-matrix-backup",
 )
+SOURCE_NAMESPACE_ID = SOURCE_R2_BUCKET
 WORKER_URL = os.getenv(
     "SKEW_IV_WORKER_URL",
     f"https://{SCRIPT_NAME}.2s6m8rz8fc.workers.dev",
 )
-KV_BINDINGS = [
+WORKER_BINDINGS = [
     {
         "type": "kv_namespace",
         "name": "SKEW_IV",
         "namespace_id": NAMESPACE_ID,
     },
     {
-        "type": "kv_namespace",
+        "type": "r2_bucket",
         "name": "ALPACA_MATRIX",
-        "namespace_id": SOURCE_NAMESPACE_ID,
+        "bucket_name": SOURCE_R2_BUCKET,
     },
 ]
 _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
@@ -90,7 +91,11 @@ def _bundle_worker() -> str:
             f'const SOURCE_NAMESPACE = "{SOURCE_NAMESPACE}";',
         )
         .replace(
-            'const SOURCE_NAMESPACE_ID = "e290dbe341d3496aac5e47d17042b3e5";',
+            'const SOURCE_R2_BUCKET = "alpaca-options-matrix-backup";',
+            f'const SOURCE_R2_BUCKET = "{SOURCE_R2_BUCKET}";',
+        )
+        .replace(
+            "const SOURCE_NAMESPACE_ID = SOURCE_R2_BUCKET;",
             f'const SOURCE_NAMESPACE_ID = "{SOURCE_NAMESPACE_ID}";',
         )
         .replace(
@@ -114,7 +119,7 @@ def deploy() -> None:
     metadata = {
         "main_module": "index.js",
         "compatibility_date": "2024-11-01",
-        "bindings": KV_BINDINGS,
+        "bindings": WORKER_BINDINGS,
     }
 
     boundary = f"----WebKitFormBoundary{uuid.uuid4().hex}"
@@ -183,8 +188,9 @@ def deploy() -> None:
                 "namespace": NAMESPACE_NAME,
                 "namespace_id": NAMESPACE_ID,
                 "source_namespace": SOURCE_NAMESPACE,
+                "source_r2_bucket": SOURCE_R2_BUCKET,
                 "source_namespace_id": SOURCE_NAMESPACE_ID,
-                "bindings": ["SKEW_IV", "ALPACA_MATRIX"],
+                "bindings": ["SKEW_IV (kv)", "ALPACA_MATRIX (r2)"],
                 "openapi": f"{WORKER_URL}/openapi.json",
             },
             indent=2,

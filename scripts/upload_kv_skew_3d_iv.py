@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,22 +33,75 @@ _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 DEFAULT_CREDENTIALS = Path("/Users/ruslantkach/Desktop/economic-calendar/.cloudflare-credentials.json")
 
 
+def clean_token(raw: str) -> str:
+    match = re.search(r"cfat_[A-Za-z0-9_\-]+", raw or "")
+    if match:
+        return match.group(0)
+    return (raw or "").strip()
+
+
 def load_credentials(account_id: str, api_token: str, credentials_path: Path | None) -> tuple[str, str]:
     load_dotenv(ROOT / ".env")
     if account_id and api_token:
-        return account_id, api_token
+        return account_id.strip().lower(), clean_token(api_token)
     cred_path = credentials_path or DEFAULT_CREDENTIALS
     if cred_path.exists():
         data = json.loads(cred_path.read_text(encoding="utf-8"))
-        return data.get("account_id", account_id), data.get("api_token", api_token)
+        return (
+            str(data.get("account_id", account_id)).strip().lower(),
+            clean_token(str(data.get("api_token", api_token))),
+        )
     return (
-        os.getenv("CLOUDFLARE_ACCOUNT_ID", account_id),
-        os.getenv("CLOUDFLARE_API_TOKEN", api_token),
+        (os.getenv("CLOUDFLARE_ACCOUNT_ID", account_id) or "").strip().lower(),
+        clean_token(os.getenv("CLOUDFLARE_API_TOKEN", api_token) or ""),
     )
 
 
 def compact_json(obj: object) -> str:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+
+def kv_get_json(account_id: str, namespace_id: str, api_token: str, key: str):
+    encoded = urllib.parse.quote(key, safe="")
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        f"/storage/kv/namespaces/{namespace_id}/values/{encoded}"
+    )
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=_SSL_CTX) as resp:
+            raw = resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    return json.loads(raw) if raw else None
+
+
+def list_summary_dates(account_id: str, namespace_id: str, api_token: str) -> list[str]:
+    """Discover historical as_of dates from existing summary keys (never overwrite)."""
+    dates: set[str] = set()
+    cursor = None
+    while True:
+        qs = ["limit=1000", "prefix=as_of/"]
+        if cursor:
+            qs.append(f"cursor={urllib.parse.quote(cursor)}")
+        url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+            f"/storage/kv/namespaces/{namespace_id}/keys?{'&'.join(qs)}"
+        )
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_token}"})
+        with urllib.request.urlopen(req, timeout=120, context=_SSL_CTX) as resp:
+            data = json.loads(resp.read().decode())
+        for item in data.get("result") or []:
+            name = item.get("name") or ""
+            match = re.match(r"as_of/(\d{4}-\d{2}-\d{2})/summary$", name)
+            if match:
+                dates.add(match.group(1))
+        cursor = (data.get("result_info") or {}).get("cursor")
+        if not cursor:
+            break
+    return sorted(dates)
 
 
 def upload_bulk(
@@ -113,6 +168,7 @@ def build_entries(
     namespace_id: str,
     payload_path: Path,
     include_matrices: bool = True,
+    historical_dates: list[str] | None = None,
 ) -> list[dict[str, str]]:
     as_of = str(payload["as_of"])
     uploaded_at = datetime.now(timezone.utc).isoformat()
@@ -125,11 +181,19 @@ def build_entries(
         | set(matrices.keys())
     )
 
+    # Append-only history: merge prior as_of dates; never drop older skew days.
+    dates = sorted({*(historical_dates or []), as_of})
+    latest_date = dates[-1] if dates else as_of
+
     summary = {
         "namespace": namespace_name,
         "namespace_id": namespace_id,
         "as_of": as_of,
+        "source_options_r2": payload.get("r2_bucket")
+        or payload.get("namespace")
+        or "alpaca-options-matrix-backup",
         "source_options_kv": payload.get("namespace") or "alpaca-options-matrix-backup",
+        "source_backend": payload.get("source_backend") or "r2",
         "source_updated_at": payload.get("source_updated_at"),
         "exported_universe": payload.get("exported_universe"),
         "kv_tickers": payload.get("kv_tickers"),
@@ -167,15 +231,18 @@ def build_entries(
         "name": namespace_name,
         "namespace_id": namespace_id,
         "openapi": "3.0.3",
-        "dates": [as_of],
-        "date_count": 1,
-        "latest_date": as_of,
+        "dates": dates,
+        "date_count": len(dates),
+        "latest_date": latest_date,
         "surface_symbols": surface_symbols,
         "matrix_symbols": matrix_symbols,
-        "source": "alpaca-options-matrix-backup + HV/BS enrichment",
+        "source": "R2 alpaca-options-matrix-backup + HV/BS enrichment",
         "source_namespace": "alpaca-options-matrix-backup",
-        "source_namespace_id": payload.get("namespace_id")
-        or "e290dbe341d3496aac5e47d17042b3e5",
+        "source_r2_bucket": payload.get("r2_bucket")
+        or payload.get("namespace_id")
+        or "alpaca-options-matrix-backup",
+        "source_backend": payload.get("source_backend") or "r2",
+        "history_policy": "append-only as_of/{date}/*; manifest merges prior dates",
         "updated_at": uploaded_at,
         "kv_key_format": {
             "summary": "as_of/{YYYY-MM-DD}/summary",
@@ -264,17 +331,36 @@ def main() -> None:
 
     payload_path = Path(args.payload).expanduser()
     payload = json.loads(payload_path.read_text(encoding="utf-8"))
+
+    # Preserve historical 3D skew dates: merge existing summaries + manifest.
+    existing_manifest = kv_get_json(
+        account_id, args.namespace_id, api_token, "manifest"
+    ) or {}
+    historical = set(existing_manifest.get("dates") or [])
+    discovered = list_summary_dates(account_id, args.namespace_id, api_token)
+    historical.update(discovered)
+    historical_dates = sorted(historical)
+    print(
+        f"Historical as_of dates retained: {len(historical_dates)} "
+        f"(latest prior={historical_dates[-1] if historical_dates else None})",
+        flush=True,
+    )
+
     entries = build_entries(
         payload,
         namespace_name=args.namespace_name,
         namespace_id=args.namespace_id,
         payload_path=payload_path,
         include_matrices=not args.skip_matrices,
+        historical_dates=historical_dates,
     )
     matrix_count = sum(1 for e in entries if "/matrix/" in e["key"])
+    manifest_entry = next(e for e in entries if e["key"] == "manifest")
+    merged_dates = json.loads(manifest_entry["value"]).get("dates") or []
     print(
         f"Prepared {len(entries)} keys for as_of={payload.get('as_of')} "
-        f"surfaces={len(payload.get('surface_symbols') or [])} matrices={matrix_count}",
+        f"surfaces={len(payload.get('surface_symbols') or [])} matrices={matrix_count} "
+        f"manifest_dates={len(merged_dates)}",
         flush=True,
     )
     if args.dry_run:
@@ -282,9 +368,13 @@ def main() -> None:
             print(f"  {e['key']} bytes={len(e['value'].encode())}")
         return
 
+    # Write non-manifest keys first, then manifest alone last so history merge
+    # cannot be clobbered by a partial/large multi-key bulk response.
+    manifest_entries = [e for e in entries if e["key"] == "manifest"]
+    data_entries = [e for e in entries if e["key"] != "manifest"]
     batch = max(1, args.batch_size)
-    for i in range(0, len(entries), batch):
-        chunk = entries[i : i + batch]
+    for i in range(0, len(data_entries), batch):
+        chunk = data_entries[i : i + batch]
         upload_bulk(
             account_id=account_id,
             namespace_id=args.namespace_id,
@@ -292,6 +382,18 @@ def main() -> None:
             entries=chunk,
         )
         print(f"Uploaded batch {i // batch + 1} ({len(chunk)} keys)", flush=True)
+    if manifest_entries:
+        upload_bulk(
+            account_id=account_id,
+            namespace_id=args.namespace_id,
+            api_token=api_token,
+            entries=manifest_entries,
+        )
+        print(
+            f"Uploaded merged manifest "
+            f"(dates={json.loads(manifest_entries[0]['value']).get('date_count')})",
+            flush=True,
+        )
 
     summary = {
         "namespace": args.namespace_name,

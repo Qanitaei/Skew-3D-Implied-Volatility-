@@ -1,9 +1,9 @@
 /**
  * Skew 3D Implied Volatility API + options mispricing matrix display
  *
- * KV bindings:
- *   SKEW_IV       -> Skew-3D-Implied-Volatility (derived surfaces / rankings)
- *   ALPACA_MATRIX -> alpaca-options-matrix-backup (source options matrices)
+ * Bindings:
+ *   SKEW_IV       -> KV Skew-3D-Implied-Volatility (derived surfaces / rankings)
+ *   ALPACA_MATRIX -> R2 alpaca-options-matrix-backup (source options matrices)
  *
  * Key formats (SKEW_IV):
  *   manifest
@@ -14,7 +14,7 @@
  *   as_of/{YYYY-MM-DD}/surface/{SYMBOL}
  *   as_of/{YYYY-MM-DD}/matrix/{SYMBOL}
  *
- * Source keys (ALPACA_MATRIX):
+ * Source keys (ALPACA_MATRIX R2):
  *   by-date/{YYYY-MM-DD}/manifest
  *   {SYMBOL}/options_matrix/{YYYY-MM-DD}
  */
@@ -25,7 +25,8 @@ import { DISPLAY_HTML } from "./display.js";
 const NAMESPACE_NAME = "Skew-3D-Implied-Volatility";
 const NAMESPACE_ID = "6090feecea284af3a313401f8d0ef0a9";
 const SOURCE_NAMESPACE = "alpaca-options-matrix-backup";
-const SOURCE_NAMESPACE_ID = "e290dbe341d3496aac5e47d17042b3e5";
+const SOURCE_R2_BUCKET = "alpaca-options-matrix-backup";
+const SOURCE_NAMESPACE_ID = SOURCE_R2_BUCKET;
 const WORKER_URL =
   "https://skew-3d-implied-volatility-shiny-darkness-9ebb.2s6m8rz8fc.workers.dev";
 const GLOBAL_MANIFEST_KEY = "manifest";
@@ -86,9 +87,24 @@ function alpacaStore(env) {
   return env.ALPACA_MATRIX || env.ALPACA_OPTIONS_MATRIX || null;
 }
 
+function isKvNamespace(store) {
+  return Boolean(store && typeof store.getWithMetadata === "function");
+}
+
 async function kvGet(store, key) {
   if (!store) return null;
-  return store.get(key, "json");
+  // KV supports typed JSON gets; R2.get's second arg is options, not a type.
+  if (isKvNamespace(store)) {
+    return store.get(key, "json");
+  }
+  const object = await store.get(key);
+  if (!object) return null;
+  if (typeof object.json === "function") return object.json();
+  if (typeof object.text === "function") {
+    const text = await object.text();
+    return text ? JSON.parse(text) : null;
+  }
+  return null;
 }
 
 function summaryKey(date) {
@@ -362,8 +378,14 @@ async function listPrefixedKeys(store, prefix) {
   let cursor;
   do {
     const listed = await store.list({ prefix, limit: 1000, cursor });
-    for (const key of listed.keys || []) names.push(key.name);
-    cursor = listed.list_complete ? undefined : listed.cursor;
+    if (Array.isArray(listed.keys)) {
+      for (const key of listed.keys) names.push(key.name);
+      cursor = listed.list_complete ? undefined : listed.cursor;
+    } else {
+      // R2 list uses objects[].key + truncated/cursor
+      for (const obj of listed.objects || []) names.push(obj.key);
+      cursor = listed.truncated ? listed.cursor : undefined;
+    }
   } while (cursor);
   return names;
 }
@@ -548,16 +570,20 @@ async function buildHealth(env, baseUrl) {
     display_url: `${baseUrl}/display`,
     retrievals_url: `${baseUrl}/retrievals`,
     kv_connected: Boolean(skew),
+    source_r2_connected: Boolean(alpaca),
     source_kv_connected: Boolean(alpaca),
     kv_bindings: [
       {
         binding: "SKEW_IV",
+        type: "kv_namespace",
         namespace: NAMESPACE_NAME,
         namespace_id: NAMESPACE_ID,
         connected: Boolean(skew),
       },
       {
         binding: "ALPACA_MATRIX",
+        type: "r2_bucket",
+        bucket: SOURCE_R2_BUCKET,
         namespace: SOURCE_NAMESPACE,
         namespace_id: SOURCE_NAMESPACE_ID,
         connected: Boolean(alpaca),
@@ -578,6 +604,8 @@ async function buildHealth(env, baseUrl) {
     namespace_id: NAMESPACE_ID,
     source_namespace: SOURCE_NAMESPACE,
     source_namespace_id: SOURCE_NAMESPACE_ID,
+    source_r2_bucket: SOURCE_R2_BUCKET,
+    source_backend: "r2",
     date_count: dates.length,
     dates,
     latest_date: sourceDate || manifest?.latest_date || null,
