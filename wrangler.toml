@@ -5,3 +5,7 @@ compatibility_date = "2024-11-01"
 [[kv_namespaces]]
 binding = "SKEW_IV"
 id = "6090feecea284af3a313401f8d0ef0a9"
+
+[[r2_buckets]]
+binding = "ALPACA_MATRIX"
+bucket_name = "alpaca-options-matrix-backup"
