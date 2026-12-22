@@ -57,5 +57,5 @@ Pricing: edge = `(mark − BS) / BS` where BS is Black-Scholes-Merton using clos
 live matrix API enrich from the newest prior HV map / enriched export (fallback: OHLCV 252d HV).
 
 Filter: DTE 5–180, moneyness 0.90–1.10, mark & BS ≥ $0.50, OI ≥ 20 or volume ≥ 10, mark/BS in [0.25, 4].
-Latest integrated pull: **2026-12-18** (69 tickers sourced; 55 with eligible rows; 11219 eligible; source updated_at 2026-12-18T22:06:45Z). Historical SKEW_IV `as_of` dates retained (84 total through 2026-12-18).
+Latest integrated pull: **2026-12-22** (100 tickers sourced; 70 with eligible rows; 18090 eligible; source updated_at 2026-12-22T22:17:02Z). Historical SKEW_IV `as_of` dates retained (86 total through 2026-12-22).
 
