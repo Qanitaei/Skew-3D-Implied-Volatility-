@@ -59,3 +59,5 @@ live matrix API enrich from the newest prior HV map / enriched export (fallback:
 Filter: DTE 5–180, moneyness 0.90–1.10, mark & BS ≥ $0.50, OI ≥ 20 or volume ≥ 10, mark/BS in [0.25, 4].
 Latest integrated pull: **2026-12-24** (100 tickers sourced; 70 with eligible rows; 18493 eligible). Historical SKEW_IV `as_of` dates retained (88 total through 2026-12-24; prior days including 2026-12-23 intact).
 
+2026-12-25 cron: R2 had a `by-date/2026-12-25/manifest` (100 tickers) but sample matrices had null marks (holiday), so the pull skipped that export and refreshed the last usable as-of **2026-12-24** without overwriting earlier skew history.
+
