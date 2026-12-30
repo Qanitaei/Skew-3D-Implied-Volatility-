@@ -104,6 +104,50 @@ def list_summary_dates(account_id: str, namespace_id: str, api_token: str) -> li
     return sorted(dates)
 
 
+def upload_one(
+    *,
+    account_id: str,
+    namespace_id: str,
+    api_token: str,
+    key: str,
+    value: str,
+    max_retries: int = 6,
+) -> None:
+    """Write a single KV value (reliable fallback when bulk is flaky)."""
+    encoded = urllib.parse.quote(key, safe="")
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        f"/storage/kv/namespaces/{namespace_id}/values/{encoded}"
+    )
+    raw = value.encode("utf-8")
+    for attempt in range(max_retries):
+        req = urllib.request.Request(
+            url,
+            data=raw,
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {api_token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120, context=_SSL_CTX) as resp:
+                result = json.loads(resp.read().decode())
+                if not result.get("success"):
+                    raise RuntimeError(f"KV put failed for {key}: {result}")
+                return
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 524) and attempt + 1 < max_retries:
+                time.sleep(min(2**attempt, 30))
+                continue
+            raise
+        except (TimeoutError, urllib.error.URLError, ssl.SSLError, OSError):
+            if attempt + 1 < max_retries:
+                time.sleep(min(2**attempt, 30))
+                continue
+            raise
+
+
 def upload_bulk(
     *,
     account_id: str,
@@ -119,6 +163,7 @@ def upload_bulk(
         f"/storage/kv/namespaces/{namespace_id}/bulk"
     )
     body = json.dumps(entries).encode("utf-8")
+    bulk_ok = False
     for attempt in range(max_retries):
         req = urllib.request.Request(
             url,
@@ -134,7 +179,8 @@ def upload_bulk(
                 result = json.loads(resp.read().decode())
                 if not result.get("success"):
                     raise RuntimeError(f"KV bulk upload failed: {result}")
-                return
+                bulk_ok = True
+                break
         except urllib.error.HTTPError as exc:
             if exc.code in (429, 524) and attempt + 1 < max_retries:
                 time.sleep(min(2**attempt, 30))
@@ -145,6 +191,32 @@ def upload_bulk(
                 time.sleep(min(2**attempt, 30))
                 continue
             raise
+
+    # Bulk can report success while values remain unreadable; verify + repair.
+    missing: list[dict[str, str]] = []
+    for entry in entries:
+        got = kv_get_json(account_id, namespace_id, api_token, entry["key"])
+        if got is None:
+            missing.append(entry)
+    if missing:
+        print(
+            f"  bulk verify miss {len(missing)}/{len(entries)}; "
+            f"falling back to single PUT",
+            flush=True,
+        )
+        for entry in missing:
+            upload_one(
+                account_id=account_id,
+                namespace_id=namespace_id,
+                api_token=api_token,
+                key=entry["key"],
+                value=entry["value"],
+            )
+            check = kv_get_json(account_id, namespace_id, api_token, entry["key"])
+            if check is None:
+                raise RuntimeError(f"KV write verify failed for {entry['key']}")
+    elif not bulk_ok:
+        raise RuntimeError("KV bulk upload failed without fallback")
 
 
 def load_matrices(payload: dict, payload_path: Path) -> dict[str, dict]:
