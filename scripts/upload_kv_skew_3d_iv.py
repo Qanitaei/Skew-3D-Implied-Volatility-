@@ -192,15 +192,23 @@ def upload_bulk(
                 continue
             raise
 
-    # Bulk can report success while values remain unreadable; verify + repair.
+    # Bulk can report success while values remain unreadable or stale; verify + repair.
+    # For manifest, require latest_date/date_count to match — existence alone is not enough.
     missing: list[dict[str, str]] = []
     for entry in entries:
         got = kv_get_json(account_id, namespace_id, api_token, entry["key"])
         if got is None:
             missing.append(entry)
+            continue
+        if entry["key"] == "manifest":
+            expected = json.loads(entry["value"])
+            if got.get("latest_date") != expected.get("latest_date") or got.get(
+                "date_count"
+            ) != expected.get("date_count"):
+                missing.append(entry)
     if missing:
         print(
-            f"  bulk verify miss {len(missing)}/{len(entries)}; "
+            f"  bulk verify miss/stale {len(missing)}/{len(entries)}; "
             f"falling back to single PUT",
             flush=True,
         )
@@ -215,6 +223,16 @@ def upload_bulk(
             check = kv_get_json(account_id, namespace_id, api_token, entry["key"])
             if check is None:
                 raise RuntimeError(f"KV write verify failed for {entry['key']}")
+            if entry["key"] == "manifest":
+                expected = json.loads(entry["value"])
+                if check.get("latest_date") != expected.get("latest_date") or check.get(
+                    "date_count"
+                ) != expected.get("date_count"):
+                    raise RuntimeError(
+                        f"KV manifest content verify failed: "
+                        f"got latest={check.get('latest_date')} "
+                        f"count={check.get('date_count')}"
+                    )
     elif not bulk_ok:
         raise RuntimeError("KV bulk upload failed without fallback")
 
